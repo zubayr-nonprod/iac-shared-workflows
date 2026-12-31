@@ -11,6 +11,14 @@ on:
         description: 'Run terraform apply (true) or plan only (false)'
         required: true
         type: boolean
+      is_destroy:
+        description: 'Plan destruction of one workspace (manual runs on main only)'
+        type: boolean
+        default: false
+      destroy_confirmation:
+        description: 'Exact working directory required when applying a destroy plan'
+        type: string
+        default: ''
       working_directory:
         description: 'Directory containing Terraform configuration'
         required: false
@@ -42,6 +50,10 @@ jobs:
     name: 'Terraform Azure (${{ inputs.environment }})'
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
+    # Serialize applies and destroys. A preview must never displace a pending write.
+    concurrency:
+      group: terraform-${{ inputs.working_directory }}-${{ inputs.is_apply && 'write' || github.run_id }}
+      cancel-in-progress: false
     env:
       # Fail on missing variables instead of hanging on an interactive prompt.
       TF_INPUT: false
@@ -55,6 +67,7 @@ jobs:
       TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
       TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
       TF_STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
+      TF_STATE_KEY: ${{ github.event.repository.name }}/${{ inputs.working_directory }}.tfstate
     defaults:
       run:
         working-directory: ${{ inputs.working_directory }}
@@ -62,6 +75,28 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Validate destroy request
+        if: inputs.is_destroy
+        working-directory: .
+        env:
+          TARGET: ${{ inputs.working_directory }}
+          DEPLOY_ENV: ${{ inputs.environment }}
+          APPLY: ${{ inputs.is_apply }}
+          CONFIRM: ${{ inputs.destroy_confirmation }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main || "$DEPLOY_ENV" != production-azure ]]; then
+            echo "::error::Destroy requires a manual run on main in production-azure."
+            exit 1
+          fi
+          if [[ ! "$TARGET" =~ ^iac/ws-[a-z0-9]([a-z0-9-]*[a-z0-9])?$ || ! -d "$TARGET" || -L iac || -L "$TARGET" ]]; then
+            echo "::error::Select one existing iac/ws-<name> directory without symlinks."
+            exit 1
+          fi
+          if [[ "$APPLY" != false && ( "$CONFIRM" != "$TARGET" || "$GITHUB_RUN_ATTEMPT" != 1 ) ]]; then
+            echo "::error::Start a new run and type $TARGET to confirm destruction."
+            exit 1
+          fi
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
@@ -80,7 +115,7 @@ jobs:
           [ "$missing" -eq 0 ] || exit 1
           echo "Deploying to subscription ${ARM_SUBSCRIPTION_ID} (tenant ${ARM_TENANT_ID}) as client ${ARM_CLIENT_ID}"
           if ! grep -qs 'backend "azurerm"' *.tf; then
-            echo "Error: no 'backend \"azurerm\" {}' block in ${{ inputs.working_directory }}; refusing to use local state."
+            echo "Error: no 'backend \"azurerm\" {}' block in $PWD; refusing to use local state."
             exit 1
           fi
           # Staging/production are approval gates over the same deployment, so one state per workspace.
@@ -91,7 +126,7 @@ jobs:
                 -backend-config="resource_group_name=${TF_STATE_RESOURCE_GROUP}" \
                 -backend-config="storage_account_name=${TF_STATE_STORAGE_ACCOUNT}" \
                 -backend-config="container_name=${TF_STATE_CONTAINER}" \
-                -backend-config="key=${{ github.event.repository.name }}/${{ inputs.working_directory }}.tfstate" \
+                -backend-config="key=${TF_STATE_KEY}" \
                 -backend-config="use_oidc=true" \
                 -backend-config="use_azuread_auth=true"; then
               break
@@ -102,7 +137,17 @@ jobs:
           done
 
       - name: Terraform Plan
+        if: ${{ !inputs.is_destroy }}
         run: terraform plan -out=tfplan
+
+      - name: Terraform Destroy Plan
+        if: inputs.is_destroy
+        run: |
+          if ! jq -e --arg key "$TF_STATE_KEY" '.backend.type == "azurerm" and .backend.config.key == $key' .terraform/terraform.tfstate >/dev/null; then
+            echo "::error::Expected the azurerm backend with state key $TF_STATE_KEY."
+            exit 1
+          fi
+          terraform plan -destroy -out=tfplan
 
       - name: Terraform Apply
         if: inputs.is_apply == true

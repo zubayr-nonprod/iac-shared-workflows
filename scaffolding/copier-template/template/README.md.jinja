@@ -20,7 +20,7 @@ Infrastructure-as-Code repository (`{{ cloud_provider }}`) managed with Terrafor
 │       └── data.tf             # Data sources
 ├── modules/                    # Reusable child modules
 ├── scripts/                    # Helper scripts
-└── .github/workflows/pipeline.yml  # CI/CD (plan on PR, apply on merge to main)
+└── .github/workflows/          # CI/CD and manual workspace workflows
 ```
 
 Additional workspaces can be added under `iac/` as `ws-<name>/`.
@@ -35,6 +35,27 @@ Additional workspaces can be added under `iac/` as `ws-<name>/`.
 Run the **Add Terraform Workspace** workflow (Actions tab → *Run workflow*)
 and provide a workspace name. It scaffolds `iac/ws-<name>/` from the shared
 template and opens a pull request with the new workspace.
+
+## Destroying a workspace
+
+{% if cloud_provider == "aws" %}
+Before deploying, configure a remote backend with a unique state key per
+workspace in `terraform.tf`. The S3 example is commented out by default.
+Destroy uses the same backend and `AWS_ROLE_ARN` as apply and rejects local state.
+
+{% endif %}
+1. In **Actions → Destroy Terraform Workspace → Run workflow**, select `main`.
+2. Enter the workspace name without `ws-` (e.g. `{{ workspace_name }}` for
+   `iac/ws-{{ workspace_name }}`). Leave **apply_destroy** unchecked and **confirmation**
+   empty. Review the **Terraform Destroy Plan** log, including shared dependencies.
+3. To delete all resources Terraform manages in that state, start a new run
+   with the same name, check **apply_destroy** and enter `iac/ws-{{ workspace_name }}`
+   in **confirmation** for this example. This run creates and immediately applies
+   a fresh destroy plan. Both runs use `production-{{ cloud_provider }}`.
+
+The folder and backend remain. A later apply can recreate the resources,
+including after a shared module or pipeline change. For permanent removal,
+delete the folder by PR after a successful destroy.
 
 ## Updating from the template
 

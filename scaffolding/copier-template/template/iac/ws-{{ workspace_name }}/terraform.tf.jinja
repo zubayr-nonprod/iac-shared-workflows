@@ -22,7 +22,7 @@ terraform {
   # Configure your remote backend (e.g. S3 + DynamoDB) here.
   # backend "s3" {
   #   bucket         = "my-tfstate-bucket"
-  #   key            = "terraform.tfstate"
+  #   key            = "{{ repo_name }}/iac/ws-{{ workspace_name }}.tfstate"
   #   region         = "us-east-1"
   #   dynamodb_table = "my-tfstate-locks"
   #   encrypt        = true

@@ -11,6 +11,14 @@ on:
         description: 'Run terraform apply (true) or plan only (false)'
         required: true
         type: boolean
+      is_destroy:
+        description: 'Plan destruction of one workspace (manual runs on main only)'
+        type: boolean
+        default: false
+      destroy_confirmation:
+        description: 'Exact working directory required when applying a destroy plan'
+        type: string
+        default: ''
       working_directory:
         description: 'Directory containing Terraform configuration'
         required: false
@@ -40,6 +48,10 @@ jobs:
     name: 'Terraform AWS (${{ inputs.environment }})'
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
+    # Serialize applies and destroys. A preview must never displace a pending write.
+    concurrency:
+      group: terraform-${{ inputs.working_directory }}-${{ inputs.is_apply && 'write' || github.run_id }}
+      cancel-in-progress: false
     env:
       # Fail on missing variables instead of hanging on an interactive prompt.
       TF_INPUT: false
@@ -52,6 +64,28 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Validate destroy request
+        if: inputs.is_destroy
+        working-directory: .
+        env:
+          TARGET: ${{ inputs.working_directory }}
+          DEPLOY_ENV: ${{ inputs.environment }}
+          APPLY: ${{ inputs.is_apply }}
+          CONFIRM: ${{ inputs.destroy_confirmation }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" != refs/heads/main || "$DEPLOY_ENV" != production-aws ]]; then
+            echo "::error::Destroy requires a manual run on main in production-aws."
+            exit 1
+          fi
+          if [[ ! "$TARGET" =~ ^iac/ws-[a-z0-9]([a-z0-9-]*[a-z0-9])?$ || ! -d "$TARGET" || -L iac || -L "$TARGET" ]]; then
+            echo "::error::Select one existing iac/ws-<name> directory without symlinks."
+            exit 1
+          fi
+          if [[ "$APPLY" != false && ( "$CONFIRM" != "$TARGET" || "$GITHUB_RUN_ATTEMPT" != 1 ) ]]; then
+            echo "::error::Start a new run and type $TARGET to confirm destruction."
+            exit 1
+          fi
 
       - name: Configure AWS Credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
@@ -68,7 +102,17 @@ jobs:
         run: terraform init
 
       - name: Terraform Plan
+        if: ${{ !inputs.is_destroy }}
         run: terraform plan -out=tfplan
+
+      - name: Terraform Destroy Plan
+        if: inputs.is_destroy
+        run: |
+          if ! jq -e '.backend.type | strings | . != "local" and length > 0' .terraform/terraform.tfstate >/dev/null; then
+            echo "::error::Configure a remote backend with a unique state key for this workspace before destroying."
+            exit 1
+          fi
+          terraform plan -destroy -out=tfplan
 
       - name: Terraform Apply
         if: inputs.is_apply == true
